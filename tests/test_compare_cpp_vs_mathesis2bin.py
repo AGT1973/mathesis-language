@@ -20,7 +20,10 @@ import pytest
 sys.path.insert(0, r"E:\MATHESIS\src")
 from mathesis2bin import DirectX64PEBuilder
 
-CPP_EXE = r"E:\github_gitlab\workspaces\POLYDIM_EinSof\tools\atelier_kernel\atelier_stiefel_cpp.exe"
+CPP_EXE = next((p for p in [
+    r"E:\SUITE\tools\atelier_kernel\atelier_stiefel_cpp.exe",
+    r"E:\github_gitlab\workspaces\POLYDIM_EinSof\tools\atelier_kernel\atelier_stiefel_cpp.exe",
+] if os.path.exists(p)), r"E:\SUITE\tools\atelier_kernel\atelier_stiefel_cpp.exe")
 M2B_EXE = r"E:\MATHESIS\bin\atelier_stiefel_mathesis2bin.exe"
 
 

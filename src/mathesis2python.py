@@ -970,6 +970,66 @@ def mathesis_norm(vec: np.ndarray) -> float:
     return _engine.neumaier_norm(vec)
 
 
+_ACTIVE_SEQLOCK_SLABS: Dict[str, Any] = {}
+
+
+def mathesis_publish_seqlock(tagname: str, tensor: np.ndarray, is_immutable: bool = False):
+    """Publica tensor a memoria compartida PmtpSeqlockBuffer con cabecera v2.1, BLAKE2s y retención de handle."""
+    from pmtp.pmtp_seqlock_abi import PmtpSeqlockBuffer
+    arr = np.ascontiguousarray(tensor, dtype=np.float64)
+    if arr.size == 0 or not np.all(np.isfinite(arr)):
+        raise ValueError("mathesis_publish_seqlock rechaza tensores vacíos, NaN o Inf.")
+    dim = arr.shape[0] if arr.ndim == 1 else arr.size
+    prev = _ACTIVE_SEQLOCK_SLABS.pop(tagname, None)
+    if prev is not None and hasattr(prev, "close"):
+        try:
+            prev.close()
+        except Exception:
+            pass
+    buf = PmtpSeqlockBuffer(tagname=tagname, dimension=dim, is_producer=True)
+    if is_immutable:
+        buf.publish_immutable_epoch(arr)
+    else:
+        buf.write_tensor(arr)
+    _ACTIVE_SEQLOCK_SLABS[tagname] = buf
+    return buf
+
+
+def mathesis_release_seqlock(tagname: str) -> bool:
+    """Libera explícitamente el descriptor productor retenido en _ACTIVE_SEQLOCK_SLABS."""
+    buf = _ACTIVE_SEQLOCK_SLABS.pop(tagname, None)
+    if buf is not None and hasattr(buf, "close"):
+        try:
+            buf.close()
+        except Exception:
+            pass
+        return True
+    return False
+
+
+def mathesis_read_seqlock(tagname: str, dimension: int, zerocopy: bool = False):
+    """Lee tensor desde memoria compartida PmtpSeqlockBuffer con verificación atómica anti-desgarro."""
+    from pmtp.pmtp_seqlock_abi import PmtpSeqlockBuffer
+    buf = PmtpSeqlockBuffer(tagname=tagname, dimension=dimension, is_producer=False)
+    try:
+        if zerocopy:
+            return buf.view_tensor_zerocopy()
+        arr, _ = buf.read_tensor()
+        return arr
+    finally:
+        if not zerocopy and hasattr(buf, "close"):
+            try:
+                buf.close()
+            except Exception:
+                pass
+
+
+def mathesis_coisometry_project(W: np.ndarray, s: np.ndarray, mode: str = "canonical"):
+    """Proyección de Stiefel continua segura S^(n-1) -> S^(k-1) con regularización Tikhonov."""
+    from pmtp.pmtp_coisometry import safe_coisometry_projection
+    return safe_coisometry_projection(W, s, mode=mode)
+
+
 if __name__ == "__main__":
     import time
     print("[*] Verificando Runtime Soberano mathesis2python v2.0 (AVX+FMA3 + Dot2 + W^X + Win64 ABI)...")

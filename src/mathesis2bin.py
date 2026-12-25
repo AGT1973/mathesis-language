@@ -15,12 +15,15 @@ import struct
 import math
 import time
 import subprocess
+from typing import Optional
+import numpy as np
 
 
 class DirectX64PEBuilder:
     """Emisor directo de opcodes x86_64 SSE2 (MGS Stiefel) y contenedor PE64 sin compilador humano."""
 
     def __init__(self, k: int = 16, d: int = 1024):
+        assert k >= 1 and d >= k, f"Se requiere d >= k >= 1, recibido k={k}, d={d}"
         assert d % 2 == 0, "D debe ser múltiplo de 2 para SSE2 (2x FP64 por registro XMM)"
         self.k = k
         self.d = d
@@ -29,19 +32,48 @@ class DirectX64PEBuilder:
     def _align(val: int, align: int) -> int:
         return (val + align - 1) & ~(align - 1)
 
-    def build_pe64(self, output_path: str, slab_out_name: bytes = b"m2b_slab.bin") -> dict:
+    @staticmethod
+    def validate_matrix(matrix: np.ndarray, expected_d: int, expected_k: int) -> np.ndarray:
+        """Valida matriz FP64 (finitud, forma y rango completo) fail-closed antes de emitir binario."""
+        arr = np.asarray(matrix, dtype=np.float64)
+        if arr.ndim != 2:
+            raise ValueError(f"MatrixGateError: se requiere matriz 2D, recibido ndim={arr.ndim}")
+        if arr.shape != (expected_d, expected_k):
+            raise ValueError(
+                f"MatrixGateError: forma esperada ({expected_d}, {expected_k}), recibida {arr.shape}"
+            )
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("MatrixGateError: matriz contiene NaN o Inf (veto fail-closed)")
+        col_norms = np.linalg.norm(arr, axis=0)
+        if np.any(col_norms <= 1e-12):
+            raise ValueError("MatrixGateError: columna nula o subnormal detectada")
+        s = np.linalg.svd(arr, compute_uv=False)
+        if np.any(s <= 1e-12):
+            raise ValueError(f"MatrixGateError: matriz deficiente en rango (sigma_min={float(np.min(s)):.3e})")
+        return arr
+
+    def build_pe64(
+        self,
+        output_path: str,
+        slab_out_name: bytes = b"m2b_slab.bin",
+        initial_matrix: Optional[np.ndarray] = None,
+    ) -> dict:
         RVA_TEXT = 0x1000
         RVA_RDATA = 0x2000
         RVA_DATA = 0x3000
 
         # ------------------------------------------------------------------
-        # 1. .data: Matriz inicial perturbada no-ortogonal St(k, D) en FP64
+        # 1. .data: Matriz inicial St(k, D) en FP64 (externa validada o sintética)
         # ------------------------------------------------------------------
         data_buf = bytearray()
-        for col in range(self.k):
-            for row in range(self.d):
-                val = math.sin(0.013 * (row + 1) * (col + 1)) + 0.25 * math.cos(0.007 * (row + 1) + 1.13 * (col + 1))
-                data_buf.extend(struct.pack("<d", val))
+        if initial_matrix is not None:
+            arr = self.validate_matrix(initial_matrix, self.d, self.k)
+            data_buf.extend(np.ascontiguousarray(arr.T, dtype="<f8").tobytes())
+        else:
+            for col in range(self.k):
+                for row in range(self.d):
+                    val = math.sin(0.013 * (row + 1) * (col + 1)) + 0.25 * math.cos(0.007 * (row + 1) + 1.13 * (col + 1))
+                    data_buf.extend(struct.pack("<d", val))
 
         # ------------------------------------------------------------------
         # 2. .rdata: Import Table (kernel32.dll) + Strings
@@ -323,11 +355,35 @@ class DirectX64PEBuilder:
             + bytes(data_buf).ljust(data_raw_size, b"\x00")
         )
 
-        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
         with open(output_path, "wb") as f:
             f.write(image)
 
-        return {"output_path": output_path, "file_bytes": len(image), "code_bytes": len(code), "k": self.k, "d": self.d}
+        return {
+            "output_path": output_path,
+            "file_bytes": len(image),
+            "code_bytes": len(code),
+            "k": self.k,
+            "d": self.d,
+            "external_matrix": initial_matrix is not None,
+        }
+
+
+def compile_matrix_to_pe64(
+    matrix: np.ndarray,
+    output_path: str,
+    slab_out_name: bytes = b"m2b_slab.bin",
+) -> dict:
+    """Compila directamente una matriz real 2D (biotecnológica/cuantitativa) a PE64 SSE2."""
+    arr = np.asarray(matrix, dtype=np.float64)
+    if arr.ndim != 2:
+        raise ValueError(f"Se requiere matriz 2D, recibido ndim={arr.ndim}")
+    d, k = arr.shape
+    return DirectX64PEBuilder(k=k, d=d).build_pe64(
+        output_path,
+        slab_out_name=slab_out_name,
+        initial_matrix=arr,
+    )
 
 
 if __name__ == "__main__":

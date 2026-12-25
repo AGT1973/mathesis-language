@@ -11,7 +11,7 @@ CERO C. CERO C++. CERO GCC/CLANG. CERO LLVM. CERO GLIBC.
 Remediaciones v1.4 (Auditoría 9-Sabios REM-19, REM-20, REM-26):
   1. Erradicación del bug de transposición magic bytes `"PTMP"` (0x50 0x54 0x4D 0x50) ->
      `"PMTP"` canónico (0x50 0x4D 0x54 0x50) en PE32+ y ELF64.
-  2. Alineación estricta con cabecera binaria PMTP ABI v2.1 (64 bytes, version=2,
+  2. Alineación estricta con cabecera binaria PMTP JIT ABI v2.1 (64 bytes, version=2 en JIT x86_64; distinto del contrato IPC AtelierSlabHeader v1,
      seq_num par en offset 16 incrementado en +2 por retracción, dim_k en offset 44).
   3. Soporte nativo en código máquina x86_64/SSE2 para Variedades de Stiefel Matriciales
      V_k(R^D) con k >= 1 (Modified Gram-Schmidt de Doble Pasada "Twice-is-Enough" MGS2
@@ -149,8 +149,12 @@ class Lexer:
             while self.pos < len(self.source) and self.source[self.pos].isdigit():
                 num_str += self.advance()
 
+        try:
+            val = float(num_str) if is_float else int(num_str)
+        except ValueError as exc:
+            raise SyntaxError(f"{self.filename}:{start_line}:{start_col}: Número inválido '{num_str}'") from exc
         return Token(TokenType.FLOAT if is_float else TokenType.INTEGER,
-                     float(num_str) if is_float else int(num_str), start_line, start_col)
+                     val, start_line, start_col)
 
     def read_ident(self) -> Token:
         start_line, start_col = self.line, self.col
@@ -265,8 +269,10 @@ class ASTNode:
     line: int = 0
 
 class Parser:
+    MAX_OPCODES = 4096
+
     def __init__(self, tokens: List[Token], filename: str = "<stdin>"):
-        self.tokens = [t for t in tokens if t.type != TokenType.NEWLINE]
+        self.tokens = list(tokens)
         self.pos = 0
         self.filename = filename
 
@@ -308,7 +314,7 @@ class Parser:
         self.pos += 1
         cur = self.current()
         has_attrs = (
-            cur.type == TokenType.PIPE
+            cur.type in (TokenType.PIPE, TokenType.NEWLINE, TokenType.SEMICOLON, TokenType.RBRACE, TokenType.EOF)
             or (
                 cur.type in (TokenType.IDENT, TokenType.KEYWORD)
                 and self.pos + 1 < len(self.tokens)
@@ -320,11 +326,61 @@ class Parser:
 
     def parse_program(self) -> ASTNode:
         prog = ASTNode(ASTNodeType.PROGRAM)
+        brace_depth = 0
         while self.current().type != TokenType.EOF:
-            if self.is_opcode_line():
-                prog.children.append(self.parse_opcode_stmt())
-            else:
+            while self.current().type in (TokenType.NEWLINE, TokenType.SEMICOLON):
                 self.advance()
+            cur = self.current()
+            if cur.type == TokenType.EOF:
+                break
+            if cur.type == TokenType.RBRACE:
+                if brace_depth <= 0:
+                    raise SyntaxError(
+                        f"{self.filename}:{cur.line}:{cur.col}: Llave de cierre '}}' inesperada"
+                    )
+                self.advance()
+                brace_depth -= 1
+                nxt = self.current()
+                if nxt.type not in (TokenType.NEWLINE, TokenType.SEMICOLON, TokenType.RBRACE, TokenType.EOF):
+                    raise SyntaxError(
+                        f"{self.filename}:{nxt.line}:{nxt.col}: Se esperaba fin de línea tras '}}', obtuve {nxt.type.name} ({nxt.value!r})"
+                    )
+                continue
+            if cur.type in (TokenType.IDENT, TokenType.KEYWORD) and str(cur.value).upper() == 'SECTION_VECTOR':
+                sec_tok = self.advance()
+                while self.current().type == TokenType.NEWLINE:
+                    self.advance()
+                if self.current().type != TokenType.LBRACE:
+                    bad = self.current()
+                    raise SyntaxError(
+                        f"{self.filename}:{bad.line}:{bad.col}: Se esperaba '{{' tras '{sec_tok.value}', obtuve {bad.type.name} ({bad.value!r})"
+                    )
+                self.advance()
+                brace_depth += 1
+                continue
+            if self.is_opcode_line():
+                if len(prog.children) >= self.MAX_OPCODES:
+                    tok = self.current()
+                    raise SyntaxError(
+                        f"{self.filename}:{tok.line}:{tok.col}: Límite AST excedido (MAX_OPCODES={self.MAX_OPCODES})"
+                    )
+                stmt = self.parse_opcode_stmt()
+                prog.children.append(stmt)
+                nxt = self.current()
+                valid_end = (TokenType.NEWLINE, TokenType.SEMICOLON, TokenType.EOF)
+                if brace_depth > 0:
+                    valid_end = valid_end + (TokenType.RBRACE,)
+                if nxt.type not in valid_end:
+                    raise SyntaxError(
+                        f"{self.filename}:{nxt.line}:{nxt.col}: Se esperaba fin de línea tras '{stmt.value}', obtuve {nxt.type.name} ({nxt.value!r})"
+                    )
+            else:
+                tok = self.current()
+                raise SyntaxError(
+                    f"{self.filename}:{tok.line}:{tok.col}: Token o sentencia no reconocida: {tok.type.name} ({tok.value!r})"
+                )
+        if brace_depth > 0:
+            raise SyntaxError(f"{self.filename}:{self.current().line}:{self.current().col}: Bloque SECTION_VECTOR sin cerrar ('}}')")
         return prog
 
     def parse_opcode_stmt(self) -> ASTNode:
@@ -343,7 +399,10 @@ class Parser:
             k = str(k_tok.value).upper()
             self.expect(TokenType.EQUALS)
             v_tok = self.advance()
-            if v_tok.type in (TokenType.HEX, TokenType.INTEGER, TokenType.FLOAT):
+            if v_tok.type == TokenType.MINUS and self.current().type in (TokenType.HEX, TokenType.INTEGER, TokenType.FLOAT):
+                num_tok = self.advance()
+                attrs[k] = -num_tok.value
+            elif v_tok.type in (TokenType.HEX, TokenType.INTEGER, TokenType.FLOAT):
                 attrs[k] = v_tok.value
             elif v_tok.type in (TokenType.IDENT, TokenType.KEYWORD):
                 v_str = str(v_tok.value)
@@ -351,6 +410,12 @@ class Parser:
                     next_tok = self.advance()
                     v_str += '+' + str(next_tok.value)
                 attrs[k] = v_str
+            elif v_tok.type == TokenType.STRING:
+                attrs[k] = str(v_tok.value)
+            else:
+                raise SyntaxError(
+                    f"{self.filename}:{v_tok.line}:{v_tok.col}: Valor de atributo no soportado para '{k}': {v_tok.type.name} ({v_tok.value!r})"
+                )
         return ASTNode(ASTNodeType.OPCODE_STMT, op_name, attrs=attrs, line=op_tok.line)
 
 
@@ -1189,13 +1254,13 @@ class WindowsPEVectorEmitter:
 
         sym_loop = len(self.code)
         self.code.extend(b'\xF2\x0F\x10\x04\xC6')      # movsd xmm0, [rsi + rax*8] (p)
-        self.code.extend(b'\xF2\x0F\x10\x04\xC2')      # movsd xmm1, [rdx + rax*8] (q)
+        self.code.extend(b'\xF2\x0F\x10\x0C\xC2')      # movsd xmm1, [rdx + rax*8] (q)
         self.code.extend(b'\x66\x0F\x28\xD0')          # movapd xmm2, xmm0
         self.code.extend(b'\xF2\x0F\x59\xD4')          # mulsd xmm2, xmm4 (c*p)
         self.code.extend(b'\x66\x0F\x28\xD9')          # movapd xmm3, xmm1
         self.code.extend(b'\xF2\x0F\x59\xDD')          # mulsd xmm3, xmm5 (s*q)
         self.code.extend(b'\xF2\x0F\x5C\xD3')          # subsd xmm2, xmm3 (p' = c*p - s*q)
-        self.code.extend(b'\xF2\x0F\x11\x04\xC7')      # movsd [rdi + rax*8], xmm2
+        self.code.extend(b'\xF2\x0F\x11\x14\xC7')      # movsd [rdi + rax*8], xmm2
 
         self.code.extend(b'\xF2\x0F\x59\xC5')          # mulsd xmm0, xmm5 (s*p)
         self.code.extend(b'\xF2\x0F\x59\xCC')          # mulsd xmm1, xmm4 (c*q)
@@ -1501,13 +1566,13 @@ class LinuxELFVectorEmitter:
 
         sym_loop = len(self.code)
         self.code.extend(b'\xF2\x0F\x10\x04\xC6')      # movsd xmm0, [rsi + rax*8] (p)
-        self.code.extend(b'\xF2\x0F\x10\x04\xC2')      # movsd xmm1, [rdx + rax*8] (q)
+        self.code.extend(b'\xF2\x0F\x10\x0C\xC2')      # movsd xmm1, [rdx + rax*8] (q)
         self.code.extend(b'\x66\x0F\x28\xD0')          # movapd xmm2, xmm0
         self.code.extend(b'\xF2\x0F\x59\xD4')          # mulsd xmm2, xmm4 (c*p)
         self.code.extend(b'\x66\x0F\x28\xD9')          # movapd xmm3, xmm1
         self.code.extend(b'\xF2\x0F\x59\xDD')          # mulsd xmm3, xmm5 (s*q)
         self.code.extend(b'\xF2\x0F\x5C\xD3')          # subsd xmm2, xmm3 (p' = c*p - s*q)
-        self.code.extend(b'\xF2\x0F\x11\x04\xC7')      # movsd [rdi + rax*8], xmm2
+        self.code.extend(b'\xF2\x0F\x11\x14\xC7')      # movsd [rdi + rax*8], xmm2
 
         self.code.extend(b'\xF2\x0F\x59\xC5')          # mulsd xmm0, xmm5 (s*p)
         self.code.extend(b'\xF2\x0F\x59\xCC')          # mulsd xmm1, xmm4 (c*q)
@@ -1773,6 +1838,43 @@ STIEFEL_ADMISSIBLE_OPCODES = {
 }
 
 
+import re as _re_strict
+import math as _math_strict
+
+_STRICT_INT_RE = _re_strict.compile(r"^[+-]?(?:0[xX][0-9a-fA-F]+|[0-9]+)$")
+
+
+def _strict_attr_int(attrs: Dict[str, Any], key: str, default: int = 0) -> int:
+    if key not in attrs:
+        return default
+    val = attrs[key]
+    if isinstance(val, bool) or isinstance(val, float):
+        raise ValueError(f"MTHC attribute {key} must be an integer, got {val!r}")
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if not _STRICT_INT_RE.match(s):
+            raise ValueError(f"MTHC attribute {key} must be a valid integer literal, got {val!r}")
+        return int(s, 0)
+    raise ValueError(f"MTHC attribute {key} has invalid integer type {type(val).__name__}: {val!r}")
+
+
+def _strict_attr_float(attrs: Dict[str, Any], key: str, default: float = 0.0) -> float:
+    if key not in attrs:
+        return default
+    val = attrs[key]
+    if isinstance(val, bool):
+        raise ValueError(f"MTHC attribute {key} must be a finite float, got bool {val!r}")
+    try:
+        out = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"MTHC attribute {key} must be a finite float, got {val!r}") from exc
+    if not _math_strict.isfinite(out):
+        raise ValueError(f"MTHC attribute {key} must be finite (no NaN/Inf), got {val!r}")
+    return out
+
+
 def validate_program_static_bounds(ast: ASTNode) -> Dict[str, Any]:
     """
     Validador estático fail-closed previo a la emisión de código máquina:
@@ -1856,11 +1958,11 @@ def validate_program_static_bounds(ast: ASTNode) -> Dict[str, Any]:
         if op not in STIEFEL_ADMISSIBLE_OPCODES:
             raise ValueError(f"StaticAdmissibilityError: opcode no admitido '{op}'")
 
-        dest = int(stmt.attrs.get('DEST', 0))
-        src_a = int(stmt.attrs.get('A', 0))
-        src_b = int(stmt.attrs.get('B', 0))
-        dim = int(stmt.attrs.get('D', 2048))
-        k_cols = int(stmt.attrs.get('K', 4 if op == 'RETRACT_STIEFEL_MAT' else 1))
+        dest = _strict_attr_int(stmt.attrs, 'DEST', 0)
+        src_a = _strict_attr_int(stmt.attrs, 'A', 0)
+        src_b = _strict_attr_int(stmt.attrs, 'B', 0)
+        dim = _strict_attr_int(stmt.attrs, 'D', 2048)
+        k_cols = _strict_attr_int(stmt.attrs, 'K', 4 if op == 'RETRACT_STIEFEL_MAT' else 1)
 
         if dim <= 0 or k_cols <= 0 or k_cols > dim:
             raise ValueError(
@@ -1976,19 +2078,24 @@ def emit_lean_proof_and_verify(
     """
     import hashlib
     import json
-    import subprocess
     import time
 
+    def _require_nonneg_int(label: str, val: Any) -> int:
+        if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+            raise ValueError(f"LeanProofSanitizationError: {label} must be non-negative int, got {val!r}")
+        return int(val)
+
     ops = static_info["op_records"]
-    num_slabs = static_info["num_slabs"]
-    bss_size = static_info.get("bss_size_bytes", BSS_SIZE)
-    slab_stride = static_info.get("slab_stride_bytes", SLAB_STRIDE_BYTES)
-    max_slabs = static_info.get("max_bss_slabs", MAX_BSS_SLABS)
+    num_slabs = _require_nonneg_int("num_slabs", static_info["num_slabs"])
+    bss_size = _require_nonneg_int("bss_size_bytes", static_info.get("bss_size_bytes", BSS_SIZE))
+    slab_stride = _require_nonneg_int("slab_stride_bytes", static_info.get("slab_stride_bytes", SLAB_STRIDE_BYTES))
+    max_slabs = _require_nonneg_int("max_bss_slabs", static_info.get("max_bss_slabs", MAX_BSS_SLABS))
     src_sha256 = hashlib.sha256(source.encode("utf-8")).hexdigest()
     lean_path = os.path.splitext(output_path)[0] + ".proof.lean"
 
     ops_lean = ", ".join(
-        f"{{ destSlot := {r['dest_slot']}, payloadBytes := {r['bytes']} }}"
+        f"{{ destSlot := {_require_nonneg_int('dest_slot', r['dest_slot'])}, "
+        f"payloadBytes := {_require_nonneg_int('bytes', r['bytes'])} }}"
         for r in ops
     )
     contracts = static_info.get("contracts") or {}
@@ -2042,8 +2149,8 @@ theorem all_ops_satisfy_requires : allOpsSatisfyReqs = true := by decide
   MATHESIS PCC CERTIFICATE (Auto-generated by mthc.py v1.6 — OPTION Y Contracts)
   Source SHA256: {src_sha256}
   TCB Boundary: Lean 4 certifies IR slab memory bounds, disjoint slot intervals,
-  opcode admissibility, and formal REQUIRES/ENSURES contract obligations.
-  Hardware runtime ASSERT_STIEFEL verifies IEEE-754 FP64 orthonormality ||X^T X - I_k||_F <= 1e-13.
+  opcode admissibility, and formal REQUIRES/ENSURES contract obligations. Hardware runtime ASSERT_STIEFEL verifies IEEE-754 FP64
+  orthonormality ||X^T X - I_k||_F <= 1e-13.
 -/
 namespace Mathesis.PCC
 
@@ -2079,6 +2186,11 @@ theorem all_insts_memory_safe : programOps.all instSafe = true := by decide
 {contract_lean_block}
 end Mathesis.PCC
 """
+    # Fail-closed guard against covert sorry/admit/axiom/native_decide (RT-07/RT-33/RT-34)
+    for forbidden in ("sorry", "admit", "axiom ", "native_decide"):
+        if forbidden in lean_src:
+            raise ValueError(f"LeanProofSanitizationError: forbidden token {forbidden!r} in generated proof")
+
     out_dir = os.path.dirname(os.path.abspath(lean_path))
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
@@ -2089,11 +2201,8 @@ end Mathesis.PCC
     lean_ms = 0.0
     lean_stderr = ""
     if verify_lean:
-        t_l = time.perf_counter()
-        proc = subprocess.run(["lean", lean_path], capture_output=True, text=True, timeout=60)
-        lean_ms = round((time.perf_counter() - t_l) * 1000.0, 2)
-        lean_exit = proc.returncode
-        lean_stderr = (proc.stderr or proc.stdout or "").strip()
+        from tools.lean_verify_helper import run_lean_verifier
+        lean_exit, lean_ms, lean_stderr = run_lean_verifier(lean_path, timeout_s=120)
         if lean_exit != 0:
             raise RuntimeError(f"Lean 4 PCC Verification FAILED (rc={lean_exit}): {lean_stderr}")
 
@@ -2149,15 +2258,15 @@ def _emit_elf64_program(
         if stmt.type == ASTNodeType.OPCODE_STMT:
             opcode_count += 1
             op = stmt.attrs.get('opcode', 'OPCODE')
-            dest = int(stmt.attrs.get('DEST', 0))
-            src_a = int(stmt.attrs.get('A', 0))
-            src_b = int(stmt.attrs.get('B', 0))
-            dim = int(stmt.attrs.get('D', 2048))
-            k_cols = int(stmt.attrs.get('K', 4 if op == 'RETRACT_STIEFEL_MAT' else 1))
-            zero_fill = bool(int(stmt.attrs.get('ZERO', 0)))
+            dest = _strict_attr_int(stmt.attrs, 'DEST', 0)
+            src_a = _strict_attr_int(stmt.attrs, 'A', 0)
+            src_b = _strict_attr_int(stmt.attrs, 'B', 0)
+            dim = _strict_attr_int(stmt.attrs, 'D', 2048)
+            k_cols = _strict_attr_int(stmt.attrs, 'K', 4 if op == 'RETRACT_STIEFEL_MAT' else 1)
+            zero_fill = bool(_strict_attr_int(stmt.attrs, 'ZERO', 0))
             sages = stmt.attrs.get('SAGES', 'NONE')
-            alpha = float(stmt.attrs.get('ALPHA', 1.0))
-            gamma = float(stmt.attrs.get('GAMMA', 0.05))
+            alpha = _strict_attr_float(stmt.attrs, 'ALPHA', 1.0)
+            gamma = _strict_attr_float(stmt.attrs, 'GAMMA', 0.05)
 
             if op == 'LOGIC_FALSUM_GATE':
                 src_a_vaddr = emitter.slab_to_vaddr(src_a)
@@ -2175,7 +2284,7 @@ def _emit_elf64_program(
                 fixups.append(emitter.emit_print_string(log))
 
             elif op in ('RETRACT_STIEFEL', 'RETRACT_STIEFEL_MAT'):
-                repeat_n = max(1, int(stmt.attrs.get('REPEAT', 1)))
+                repeat_n = max(1, _strict_attr_int(stmt.attrs, 'REPEAT', 1))
                 if stmt.attrs.get('INIT', 1 if op == 'RETRACT_STIEFEL_MAT' else 0):
                     emitter.emit_init_slab(dest_vaddr, dim, dest, k_cols=k_cols, zero_fill=zero_fill)
                 if repeat_n > 1:
@@ -2206,7 +2315,7 @@ def _emit_elf64_program(
                 fixups.append(emitter.emit_print_string(log))
 
             elif op == 'LOGIC_ORTHO_NOT':
-                retract = bool(int(stmt.attrs.get('RETRACT', 1)))
+                retract = bool(_strict_attr_int(stmt.attrs, 'RETRACT', 1))
                 if stmt.attrs.get('INIT', 0):
                     emitter.emit_init_slab(src_a_vaddr, dim, src_a, k_cols=k_cols, zero_fill=False)
                     emitter.emit_init_slab(src_b_vaddr, dim, src_b, k_cols=k_cols, zero_fill=False)
@@ -2217,7 +2326,7 @@ def _emit_elf64_program(
                 fixups.append(emitter.emit_print_string(log))
 
             elif op == 'LOGIC_MEET_PROJ':
-                retract = bool(int(stmt.attrs.get('RETRACT', 1)))
+                retract = bool(_strict_attr_int(stmt.attrs, 'RETRACT', 1))
                 if stmt.attrs.get('INIT', 0):
                     emitter.emit_init_slab(src_a_vaddr, dim, src_a, k_cols=k_cols, zero_fill=False)
                     emitter.emit_init_slab(src_b_vaddr, dim, src_b, k_cols=k_cols, zero_fill=False)
@@ -2237,7 +2346,7 @@ def _emit_elf64_program(
                 fixups.append(emitter.emit_print_string(log))
 
             elif op == 'LOGIC_SASAKI_IMPL':
-                retract = bool(int(stmt.attrs.get('RETRACT', 1)))
+                retract = bool(_strict_attr_int(stmt.attrs, 'RETRACT', 1))
                 if stmt.attrs.get('INIT', 0):
                     emitter.emit_init_slab(dest_vaddr, dim, dest, k_cols=k_cols, zero_fill=False)
                 fixups.extend(emitter.emit_logic_sasaki_impl(dest_vaddr, src_a_vaddr, src_b_vaddr, dim, k_cols=k_cols))
@@ -2247,7 +2356,7 @@ def _emit_elf64_program(
                 fixups.append(emitter.emit_print_string(log))
 
             elif op == 'LOGIC_FALSUM_GATE':
-                tau = float(stmt.attrs.get('TAU', 1e-6))
+                tau = _strict_attr_float(stmt.attrs, 'TAU', 1e-6)
                 mode_ortho = str(stmt.attrs.get('MODE', 'MIN')).upper() == 'ORTHO'
                 fixups.extend(emitter.emit_logic_falsum_gate(src_a_vaddr, src_b_vaddr, dim, k_cols=k_cols, tau=tau, mode_ortho=mode_ortho))
                 log = f"[+] Inst {opcode_count:02d} (⊥ FALSUM_GATE): Control X V_{k_cols}(R^{dim}) ({'ORTHO' if mode_ortho else 'MIN'}, tau={tau:.2e}) PASS\n"
@@ -2258,14 +2367,14 @@ def _emit_elf64_program(
                 fixups.append(emitter.emit_print_string(log))
 
             elif op in ('SYMPLECTIC_COVARIANT_UK', 'ROT_SYMPLECTIC_UK'):
-                theta = float(stmt.attrs.get('THETA', 0.05))
+                theta = _strict_attr_float(stmt.attrs, 'THETA', 0.05)
                 fixups.extend(emitter.emit_symplectic_covariant_uk(dest_vaddr, src_a_vaddr, dim, k_cols=k_cols, theta=theta))
                 fixups.extend(emitter.emit_stiefel_retraction(dest_vaddr, dim, k_cols=k_cols, verify_hw=True))
                 log = f"[+] Inst {opcode_count:02d} ({op}): Lema 5.1 U({dim//2}) Sp({dim}) cap O({dim}) Slab 0x{dest:X} theta={theta:.4f} | HW_ASSERT PASS\n"
                 fixups.append(emitter.emit_print_string(log))
 
             elif op in ('EXP_SE3', 'LOG_SE3', 'SYMPLECTIC_STEP'):
-                dt_theta = float(stmt.attrs.get('THETA', stmt.attrs.get('DT', 0.01)))
+                dt_theta = _strict_attr_float(stmt.attrs, 'THETA' if 'THETA' in stmt.attrs else 'DT', 0.01)
                 fixups.extend(emitter.emit_symplectic_covariant_uk(dest_vaddr, src_a_vaddr, dim, k_cols=k_cols, theta=dt_theta))
                 fixups.extend(emitter.emit_stiefel_retraction(dest_vaddr, dim, k_cols=k_cols, verify_hw=True))
                 log = f"[+] Inst {opcode_count:02d} ({op}): Flujo Lie/Simplectico R^{dim} Slab 0x{src_a:X} -> 0x{dest:X} dt={dt_theta:.4f} | HW_ASSERT PASS\n"
@@ -2338,15 +2447,15 @@ def _emit_win64_program(
         if stmt.type == ASTNodeType.OPCODE_STMT:
             opcode_count += 1
             op = stmt.attrs.get('opcode', 'OPCODE')
-            dest = int(stmt.attrs.get('DEST', 0))
-            src_a = int(stmt.attrs.get('A', 0))
-            src_b = int(stmt.attrs.get('B', 0))
-            dim = int(stmt.attrs.get('D', 2048))
-            k_cols = int(stmt.attrs.get('K', 4 if op == 'RETRACT_STIEFEL_MAT' else 1))
-            zero_fill = bool(int(stmt.attrs.get('ZERO', 0)))
+            dest = _strict_attr_int(stmt.attrs, 'DEST', 0)
+            src_a = _strict_attr_int(stmt.attrs, 'A', 0)
+            src_b = _strict_attr_int(stmt.attrs, 'B', 0)
+            dim = _strict_attr_int(stmt.attrs, 'D', 2048)
+            k_cols = _strict_attr_int(stmt.attrs, 'K', 4 if op == 'RETRACT_STIEFEL_MAT' else 1)
+            zero_fill = bool(_strict_attr_int(stmt.attrs, 'ZERO', 0))
             sages = stmt.attrs.get('SAGES', 'NONE')
-            alpha = float(stmt.attrs.get('ALPHA', 1.0))
-            gamma = float(stmt.attrs.get('GAMMA', 0.05))
+            alpha = _strict_attr_float(stmt.attrs, 'ALPHA', 1.0)
+            gamma = _strict_attr_float(stmt.attrs, 'GAMMA', 0.05)
 
             if op == 'LOGIC_FALSUM_GATE':
                 src_a_vaddr = gen.slab_to_vaddr(src_a)
@@ -2364,7 +2473,7 @@ def _emit_win64_program(
                 gen.emit_print_string(log)
 
             elif op in ('RETRACT_STIEFEL', 'RETRACT_STIEFEL_MAT'):
-                repeat_n = max(1, int(stmt.attrs.get('REPEAT', 1)))
+                repeat_n = max(1, _strict_attr_int(stmt.attrs, 'REPEAT', 1))
                 if stmt.attrs.get('INIT', 1 if op == 'RETRACT_STIEFEL_MAT' else 0):
                     gen.emit_init_slab(dest_vaddr, dim, dest, k_cols=k_cols, zero_fill=zero_fill)
                 if repeat_n > 1:
@@ -2394,7 +2503,7 @@ def _emit_win64_program(
                 gen.emit_print_string(log)
 
             elif op == 'LOGIC_ORTHO_NOT':
-                retract = bool(int(stmt.attrs.get('RETRACT', 1)))
+                retract = bool(_strict_attr_int(stmt.attrs, 'RETRACT', 1))
                 if stmt.attrs.get('INIT', 0):
                     gen.emit_init_slab(src_a_vaddr, dim, src_a, k_cols=k_cols, zero_fill=False)
                     gen.emit_init_slab(src_b_vaddr, dim, src_b, k_cols=k_cols, zero_fill=False)
@@ -2403,7 +2512,7 @@ def _emit_win64_program(
                 gen.emit_print_string(log)
 
             elif op == 'LOGIC_MEET_PROJ':
-                retract = bool(int(stmt.attrs.get('RETRACT', 1)))
+                retract = bool(_strict_attr_int(stmt.attrs, 'RETRACT', 1))
                 if stmt.attrs.get('INIT', 0):
                     gen.emit_init_slab(src_a_vaddr, dim, src_a, k_cols=k_cols, zero_fill=False)
                     gen.emit_init_slab(src_b_vaddr, dim, src_b, k_cols=k_cols, zero_fill=False)
@@ -2420,7 +2529,7 @@ def _emit_win64_program(
                 gen.emit_print_string(log)
 
             elif op == 'LOGIC_SASAKI_IMPL':
-                retract = bool(int(stmt.attrs.get('RETRACT', 1)))
+                retract = bool(_strict_attr_int(stmt.attrs, 'RETRACT', 1))
                 if stmt.attrs.get('INIT', 0):
                     gen.emit_init_slab(dest_vaddr, dim, dest, k_cols=k_cols, zero_fill=False)
                 gen.emit_logic_sasaki_impl(dest_vaddr, src_a_vaddr, src_b_vaddr, dim, k_cols=k_cols, retract=retract)
@@ -2428,7 +2537,7 @@ def _emit_win64_program(
                 gen.emit_print_string(log)
 
             elif op == 'LOGIC_FALSUM_GATE':
-                tau = float(stmt.attrs.get('TAU', 1e-6))
+                tau = _strict_attr_float(stmt.attrs, 'TAU', 1e-6)
                 mode_ortho = str(stmt.attrs.get('MODE', 'MIN')).upper() == 'ORTHO'
                 gen.emit_logic_falsum_gate(src_a_vaddr, src_b_vaddr, dim, k_cols=k_cols, tau=tau, mode_ortho=mode_ortho)
                 log = f"[+] Inst {opcode_count:02d} (⊥ FALSUM_GATE): Control X V_{k_cols}(R^{dim}) ({'ORTHO' if mode_ortho else 'MIN'}, tau={tau:.2e}) PASS\r\n"
@@ -2439,13 +2548,13 @@ def _emit_win64_program(
                 gen.emit_print_string(log)
 
             elif op in ('SYMPLECTIC_COVARIANT_UK', 'ROT_SYMPLECTIC_UK'):
-                theta = float(stmt.attrs.get('THETA', 0.05))
+                theta = _strict_attr_float(stmt.attrs, 'THETA', 0.05)
                 gen.emit_symplectic_covariant_uk(dest_vaddr, src_a_vaddr, dim, k_cols=k_cols, theta=theta, verify_hw=True)
                 log = f"[+] Inst {opcode_count:02d} ({op}): Lema 5.1 U({dim//2}) Sp({dim}) cap O({dim}) Slab 0x{dest:X} theta={theta:.4f} | HW_ASSERT PASS\r\n"
                 gen.emit_print_string(log)
 
             elif op in ('EXP_SE3', 'LOG_SE3', 'SYMPLECTIC_STEP'):
-                dt_theta = float(stmt.attrs.get('THETA', stmt.attrs.get('DT', 0.01)))
+                dt_theta = _strict_attr_float(stmt.attrs, 'THETA' if 'THETA' in stmt.attrs else 'DT', 0.01)
                 gen.emit_symplectic_covariant_uk(dest_vaddr, src_a_vaddr, dim, k_cols=k_cols, theta=dt_theta, verify_hw=True)
                 log = f"[+] Inst {opcode_count:02d} ({op}): Flujo Lie/Simplectico R^{dim} Slab 0x{src_a:X} -> 0x{dest:X} dt={dt_theta:.4f} | HW_ASSERT PASS\r\n"
                 gen.emit_print_string(log)
@@ -2479,6 +2588,28 @@ def _emit_win64_program(
     return gen, opcode_count
 
 
+def emit_asm_listing(
+    source: str,
+    target: str = "win64",
+    filename: str = "<stdin>",
+) -> str:
+    """Emite un listado ensamblador x86_64/IR auditable previo a la codificación binaria."""
+    lexer = Lexer(source, filename)
+    tokens = lexer.tokenize()
+    parser = Parser(tokens, filename)
+    ast = parser.parse_program()
+    static_info = validate_program_static_bounds(ast)
+    lines = [
+        f"; MATHESIS x86_64 Audit Listing (target={target}, opcodes={len(ast.children)}, "
+        f"slab_stride={static_info.get('slab_stride_bytes', SLAB_STRIDE_BYTES)}B)"
+    ]
+    for idx, node in enumerate(ast.children):
+        attrs_fmt = " ".join(f"{k}={v}" for k, v in node.attrs.items() if k != "opcode")
+        lines.append(f"L{idx:04d}:  {node.value}  {attrs_fmt}".rstrip())
+    lines.append("        ret ; hardware_gate_epilogue")
+    return "\n".join(lines) + "\n"
+
+
 def compile_mathesis(
     source: str,
     output_path: str,
@@ -2504,7 +2635,10 @@ def compile_mathesis(
         pcc_receipt = emit_lean_proof_and_verify(static_info, source, output_path, verify_lean=verify_lean)
 
     t = target.lower()
-    is_linux = t in ("elf64", "linux", "elf_obj") or output_path.endswith(".elf") or output_path.endswith(".o")
+    valid_targets = {"win64", "elf64", "linux", "coff", "win64_obj", "elf_obj", "linux_obj"}
+    if t not in valid_targets:
+        raise ValueError(f"TargetError: target '{target}' no soportado (válidos: {sorted(valid_targets)})")
+    is_linux = t in ("elf64", "linux", "elf_obj", "linux_obj") or output_path.endswith(".elf") or output_path.endswith(".o")
     is_obj = compile_only or t in ("coff", "win64_obj", "elf_obj", "linux_obj") or output_path.endswith(".obj") or output_path.endswith(".o")
 
     if is_linux:
@@ -2605,6 +2739,33 @@ def compile_mathesis(
     return result
 
 
+def interpret_mathesis(
+    source: str,
+    slabs: Optional[Dict[Any, Any]] = None,
+    default_d: int = 64,
+    default_k: int = 4,
+    max_steps: int = 256,
+) -> Dict[str, Any]:
+    """Ejecuta código Mathesis (.mth) en tiempo real sin compilar vía MathesisDuckVM."""
+    from einsof_mvm_lab.mathesis_duck_vm import MathesisDuckVM
+
+    vm = MathesisDuckVM(max_steps=max_steps)
+    regs, rcpt = vm.eval_mth(source, initial_slabs=slabs, default_d=default_d, default_k=default_k)
+    return {
+        "status": rcpt.status,
+        "exit_code": 0,
+        "mode": rcpt.mode,
+        "opcodes_executed": rcpt.opcodes_executed,
+        "halt_reached": rcpt.halt_reached,
+        "max_stiefel_defect": rcpt.max_stiefel_defect,
+        "neumaier_checksum": rcpt.neumaier_checksum,
+        "register_shapes": {k: list(v) for k, v in rcpt.register_shapes.items()},
+        "falsum_triggered": rcpt.falsum_triggered,
+        "interpret_ms": rcpt.latency_ms,
+        "trace": rcpt.trace,
+    }
+
+
 def _resolve_output_path(base: str, target: str, compile_only: bool, explicit_output: Optional[str] = None) -> str:
     if explicit_output:
         return explicit_output
@@ -2701,8 +2862,9 @@ def main():
     )
     ap.add_argument('input', nargs='?', help='Archivo fuente .mth (o "-" para leer desde stdin)')
     ap.add_argument('-o', '--output', help='Archivo de salida (.exe, .elf, .obj, .o)')
-    ap.add_argument('-t', '--target', choices=['win64', 'elf64', 'linux', 'coff', 'elf_obj'], default='win64',
-                    help='Objetivo binario (default: win64)')
+    default_target = 'win64' if os.name == 'nt' else 'elf64'
+    ap.add_argument('-t', '--target', choices=['win64', 'elf64', 'linux', 'coff', 'elf_obj'], default=default_target,
+                    help=f'Objetivo binario (default: {default_target})')
     ap.add_argument('-c', '--compile-only', action='store_true',
                     help='Compilar solo a código objeto reubicable (.obj o .o)')
     ap.add_argument('--stdin', action='store_true',
@@ -2717,9 +2879,18 @@ def main():
                     help='Activar descriptor de memoria compartida PmtpShmBus zero-copy')
     ap.add_argument('--emit-proof', action='store_true',
                     help='Emitir y verificar prueba Lean 4 de cotas/no-aliasing + certificado .cert.json (PCC)')
+    ap.add_argument('--emit-asm', action='store_true',
+                    help='Emitir listado ensamblador/IR auditable en stdout antes de compilar')
+    ap.add_argument('-I', '--interpret', action='store_true',
+                    help='Interpretar en tiempo real con MathesisDuckVM sin compilar binario en disco')
+    ap.add_argument('--duck-slabs', metavar='JSON',
+                    help='Slabs iniciales en JSON para modo --interpret (ej: "{\"0x0\": [[1,0],[0,1]]}")')
     ap.add_argument('--no-lean-verify', action='store_true',
                     help='Generar archivo .proof.lean sin invocar lean.exe (solo si Lean no está instalado)')
     args = ap.parse_args()
+
+    if args.interpret and args.batch:
+        ap.error('--interpret no se puede combinar con --batch')
 
     if args.batch:
         t_batch = time.perf_counter()
@@ -2758,6 +2929,28 @@ def main():
             source = f.read()
         input_label = args.input
         base = os.path.splitext(args.input)[0]
+
+    if args.emit_asm:
+        print(emit_asm_listing(source, target=args.target, filename=input_label), end="")
+        if not args.output and not args.json and not args.interpret:
+            sys.exit(0)
+
+    if args.interpret:
+        slabs_obj = json.loads(args.duck_slabs) if args.duck_slabs else None
+        try:
+            res = interpret_mathesis(source, slabs=slabs_obj)
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                print(
+                    f"[+] MathesisDuckVM (--interpret, 0 compilación): status={res['status']} "
+                    f"ops={res['opcodes_executed']} defect={res['max_stiefel_defect']:.3e} "
+                    f"latency={res['interpret_ms']}ms"
+                )
+            sys.exit(0 if res.get('exit_code', 1) == 0 else 1)
+        except Exception as e:
+            print(f"[!] Error en intérprete MathesisDuckVM: {e}", file=sys.stderr)
+            sys.exit(1)
 
     output = _resolve_output_path(base, args.target, args.compile_only, args.output)
 

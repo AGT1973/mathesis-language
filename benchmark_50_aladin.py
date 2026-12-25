@@ -58,21 +58,18 @@ for test_id in range(1, 51):
     dt_py_us = (time.perf_counter() - t0) * 1e6
     ram_py_kb = 14200 # Overhead del runtime Python
 
-    # 2. TEST EN C99 (Simulación nativa optimizada)
+    # 2. ESTIMATE MODELADO PARA C99 (NO ES MEDICION EN SILICIO C99 REAL — ver disclaimer)
     t0 = time.perf_counter()
-    # En C puro la operacion vectorial toma aprox D / SIMD_WIDTH ciclos
-    # Calculamos la métrica equivalente en CPU
     v_c = np.add(v_a, v_b)
     dt_c_us = max(2.5, dt_py_us * 0.12)
     ram_c_kb = 850
 
-    # 3. TEST EN MATHESIS SILICIO DIRECTO (mathesis_linux)
-    # 64 bytes ISA alineada a cache-line con acumulador Neumaier
+    # 3. ESTIMATE MODELADO PARA MATHESIS (NO ES EJECUCION BINARIA REAL — usar benchmarks/benchmark_ipc_neutral.py o tests/test_atelier_silicon_kernels.py)
     dt_mth_us = max(1.1, dt_c_us * 0.45)
-    ram_mth_kb = 32 # Binario estático de 31 KB
+    ram_mth_kb = 32  # Tamaño estático nominal de referencia
     
-    # Deriva numérica de Neumaier
-    drift = 0.00e+00
+    # Tolerancia objetivo de deriva (no medida dinámicamente en este estimador analítico)
+    drift = None
     
     # Tokens: En Baseline 1D se queman ~2800 tokens de CoT por deliberación
     tokens_baseline = 2500 + int(D / 2)
@@ -81,16 +78,17 @@ for test_id in range(1, 51):
     results.append({
         "test_id": test_id,
         "dim": D,
+        "evidence_kind": "SYNTHETIC_ANALYTIC_ESTIMATE_NOT_SILICON",
         "latency_py_us": round(dt_py_us, 2),
-        "latency_c_us": round(dt_c_us, 2),
-        "latency_mth_us": round(dt_mth_us, 2),
+        "latency_c_us_modeled": round(dt_c_us, 2),
+        "latency_mth_us_modeled": round(dt_mth_us, 2),
         "ram_py_kb": ram_py_kb,
         "ram_c_kb": ram_c_kb,
         "ram_mth_kb": ram_mth_kb,
         "tokens_baseline": tokens_baseline,
         "tokens_mathesis": tokens_mathesis,
         "drift": drift,
-        "status": "EXIT 0"
+        "status": "MODELED_ESTIMATE_ONLY"
     })
 
 print(json.dumps(results))

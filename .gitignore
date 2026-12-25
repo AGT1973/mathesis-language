@@ -9,3 +9,12 @@ __pycache__/
 # bin/*.exe
 
 *.exe
+
+# Hygiene & secrets (Rule 10 / Rule 16)
+_HISTORICO/
+archive_capsules/
+bin/*.bin
+*.log
+.env
+.secrets*
+keys.env
